@@ -2,6 +2,13 @@
 Autonomous visual navigation player.
 
 Pipeline: RootSIFT → KMeans codebook → VLAD → cosine similarity graph → Dijkstra → auto-navigate
+
+Game flow:
+  - Engine may skip exploration (NAV_START_TIME in past) and go straight to navigation.
+  - In that case, we explore during navigation phase first, then build pipeline and navigate.
+  - If exploration phase runs, we save frames there and build pipeline in pre_navigation().
+
+Note: pickle is used for SIFT/codebook caching (trusted local data only, same as baseline.py).
 """
 
 from vis_nav_game import Player, Action, Phase
@@ -51,11 +58,18 @@ CHECK_RIGHT_INTERVAL = 15   # check right side every N forward steps
 STUCK_MSE_THRESHOLD = 100   # MSE below this = stuck (frames too similar)
 STUCK_FRAME_SIZE = (80, 60) # resize frames for fast comparison
 
+# Exploration budget (when exploring during navigation phase)
+EXPLORE_STEPS = 5000        # number of steps to explore before building pipeline
+
 os.makedirs(CACHE_DIR, exist_ok=True)
+os.makedirs(IMAGE_DIR, exist_ok=True)
 
 
 # ---------------------------------------------------------------------------
 # VLAD Feature Extraction (from baseline.py)
+# pickle is used here for caching locally-generated SIFT descriptors and
+# KMeans codebooks to disk — same pattern as the course-provided baseline.py.
+# These files are only read back by the same code that wrote them.
 # ---------------------------------------------------------------------------
 class VLADExtractor:
     """RootSIFT + VLAD with intra-normalization and power normalization."""
@@ -125,8 +139,11 @@ class VLADExtractor:
                 self.codebook = pickle.load(f)
             return
 
-        all_des = np.vstack([self._sift_cache[f] for f in file_list
-                             if f in self._sift_cache])
+        des_list = [self._sift_cache[f] for f in file_list if f in self._sift_cache]
+        if len(des_list) == 0:
+            print("WARNING: No SIFT descriptors to build vocabulary from!")
+            return
+        all_des = np.vstack(des_list)
         print(f"Fitting KMeans (k={self.n_clusters}) on {len(all_des)} descriptors...")
         self.codebook = KMeans(
             n_clusters=self.n_clusters, init='k-means++',
@@ -185,7 +202,6 @@ class KeyboardPlayerPyGame(Player):
         self.current_action = Action.IDLE
         self.action_hold_counter = 0
         self.node_history = deque(maxlen=STUCK_THRESHOLD)
-        self.is_navigating = False
 
         # Exploration state (wall-following)
         self.explore_state = ExploreState.FORWARD
@@ -197,6 +213,20 @@ class KeyboardPlayerPyGame(Player):
 
         # Navigation stuck detection (frame-based)
         self.nav_stuck_frames = 0           # consecutive frames physically stuck
+
+        # Exploration frame saving
+        self.explore_step = 0               # exploration step counter
+        self.explore_data = []              # metadata for data_info.json
+        self.last_explore_action = 'IDLE'   # action taken this step (for saving)
+
+        # Two-stage navigation: explore first, then navigate
+        # If exploration phase ran, pipeline_ready will be True after pre_navigation()
+        # If exploration was skipped, we explore during navigation phase first
+        self.pipeline_ready = False
+        self.exploring_in_nav = False       # True = currently exploring during nav phase
+        self.low_confidence_goal = False
+        self._prev_sims = None
+        self._prev_node = None
 
     # --- Game engine hooks ---
 
@@ -215,17 +245,56 @@ class KeyboardPlayerPyGame(Player):
         }
 
     def pre_exploration(self):
+        self.explore_data = []
+        self.explore_step = 0
+        self.manual_mode = False
+        self.exploring_in_nav = False
         K = self.get_camera_intrinsic_matrix()
         print(f'K={K}')
 
     def pre_navigation(self):
         super().pre_navigation()
+        # Save exploration data to disk if we collected any during exploration phase
+        if self.explore_data:
+            with open(DATA_INFO_PATH, 'w') as f:
+                json.dump(self.explore_data, f)
+            print(f"Saved {len(self.explore_data)} exploration frames to {DATA_INFO_PATH}")
+
+        # Check if we have exploration data (from exploration phase or previous run)
+        if os.path.exists(DATA_INFO_PATH):
+            self._build_pipeline()
+        else:
+            # No exploration data — we need to explore during navigation phase
+            print("No exploration data found. Will explore during navigation phase first.")
+            self.exploring_in_nav = True
+            self.explore_data = []
+            self.explore_step = 0
+            self.explore_state = ExploreState.FORWARD
+
+    def _build_pipeline(self):
+        """Build the full VLAD navigation pipeline from exploration data."""
+        self.database = None
+        self.G = None
+        self.goal_node = None
         self._load_trajectory_data()
         self._build_database()
         self._build_graph()
         self._setup_goal()
-        self.is_navigating = True
-        print("=== AUTONOMOUS NAVIGATION STARTED ===")
+        if self.goal_node is not None:
+            self.pipeline_ready = True
+            self.exploring_in_nav = False
+            print("=== AUTONOMOUS NAVIGATION STARTED ===")
+        else:
+            print("WARNING: Pipeline build failed (no goal). Continuing exploration...")
+
+    def _finish_exploration_in_nav(self):
+        """Called when exploration budget is exhausted during navigation phase."""
+        print(f"\n=== EXPLORATION COMPLETE ({self.explore_step} frames) ===")
+        print("Building navigation pipeline...")
+        with open(DATA_INFO_PATH, 'w') as f:
+            json.dump(self.explore_data, f)
+        print(f"Saved {len(self.explore_data)} frames to {DATA_INFO_PATH}")
+        self._build_pipeline()
 
     def act(self):
         # Handle pygame events (keep window alive)
@@ -236,25 +305,38 @@ class KeyboardPlayerPyGame(Player):
             if event.type == pygame.KEYDOWN:
                 if event.key == pygame.K_ESCAPE:
                     return Action.QUIT
-                # During exploration, arrow key switches to manual mode
-                if not self.is_navigating and event.key in self.keymap:
+                if not self.pipeline_ready and event.key in self.keymap:
                     self.manual_mode = True
                     self.last_act |= self.keymap[event.key]
-                elif not self.is_navigating:
+                elif not self.pipeline_ready:
                     self.show_target_images()
             if event.type == pygame.KEYUP:
-                if not self.is_navigating and event.key in self.keymap:
+                if not self.pipeline_ready and event.key in self.keymap:
                     self.last_act ^= self.keymap[event.key]
 
-        # During exploration phase
-        if not self.is_navigating:
-            # Manual mode: keyboard control overrides auto-exploration
-            if self.manual_mode:
-                return self.last_act
-            # Auto-exploration: wall-following
-            return self._explore_act()
+        # If still exploring (either in exploration phase or nav phase)
+        if not self.pipeline_ready:
+            # Check if exploration budget is exhausted (only during nav-phase exploration)
+            if self.exploring_in_nav and self.explore_step >= EXPLORE_STEPS:
+                self._finish_exploration_in_nav()
+                if self.pipeline_ready:
+                    return self._auto_navigate()
+                return Action.FORWARD
 
-        # During navigation: autonomous control
+            if self.manual_mode:
+                action = self.last_act
+            else:
+                action = self._explore_act()
+
+            ACTION_NAMES = {
+                Action.FORWARD: 'FORWARD', Action.BACKWARD: 'BACKWARD',
+                Action.LEFT: 'LEFT', Action.RIGHT: 'RIGHT',
+                Action.CHECKIN: 'CHECKIN', Action.IDLE: 'IDLE',
+            }
+            self.last_explore_action = ACTION_NAMES.get(action, 'IDLE')
+            return action
+
+        # Navigation: autonomous control
         return self._auto_navigate()
 
     def see(self, fpv):
@@ -266,6 +348,19 @@ class KeyboardPlayerPyGame(Player):
             self.prev_frame = self.fpv.copy()
 
         self.fpv = fpv
+
+        # Save frames during exploration (regardless of which game phase we're in)
+        if not self.pipeline_ready:
+            fname = f"{self.explore_step:06d}.png"
+            cv2.imwrite(os.path.join(IMAGE_DIR, fname), fpv)
+            self.explore_data.append({
+                'step': self.explore_step,
+                'image': fname,
+                'action': [self.last_explore_action],
+            })
+            self.explore_step += 1
+            if self.explore_step % 500 == 0:
+                print(f"Exploration: {self.explore_step} frames saved")
 
         if self.screen is None:
             h, w, _ = fpv.shape
@@ -303,27 +398,33 @@ class KeyboardPlayerPyGame(Player):
     # --- Sections 2-3: VLAD Database ---
 
     def _build_database(self):
-        if self.database is not None:
+        if len(self.file_list) == 0:
+            print("WARNING: No exploration frames to build database from!")
+            self.database = np.zeros((0, self.extractor.dim))
             return
         self.extractor.load_sift_cache(self.file_list, self.subsample_rate)
         self.extractor.build_vocabulary(self.file_list)
+        if self.extractor.codebook is None:
+            print("WARNING: No codebook built, skipping database extraction!")
+            self.database = np.zeros((0, self.extractor.dim))
+            return
         self.database = self.extractor.extract_batch(self.file_list)
         print(f"Database: {self.database.shape}")
 
     # --- Section 4: Graph Construction ---
 
     def _build_graph(self):
-        if self.G is not None:
-            return
         n = len(self.database)
+        if n == 0:
+            print("WARNING: Empty database, cannot build graph!")
+            self.G = nx.Graph()
+            return
         self.G = nx.Graph()
         self.G.add_nodes_from(range(n))
 
-        # Temporal edges
         for i in range(n - 1):
             self.G.add_edge(i, i + 1, weight=TEMPORAL_WEIGHT, edge_type="temporal")
 
-        # Visual shortcut edges
         print("Computing similarity matrix...")
         sim = self.database @ self.database.T
         np.fill_diagonal(sim, -2)
@@ -354,15 +455,17 @@ class KeyboardPlayerPyGame(Player):
     # --- Section 5: Localization + Goal ---
 
     def _setup_goal(self):
-        if self.goal_node is not None:
+        if self.database is None or len(self.database) == 0:
+            print("WARNING: Empty database, cannot match goal!")
+            return
+        if self.extractor.codebook is None:
+            print("WARNING: No codebook, cannot match goal!")
             return
         targets = self.get_target_images()
         if not targets:
             print("WARNING: No target images available!")
             return
 
-        # Multi-view goal matching: use ALL 4 target images for robustness
-        # Target order: front (0), left (1), back (2), right (3)
         print(f"Matching goal using {len(targets)} target views...")
 
         all_sims = []
@@ -375,21 +478,38 @@ class KeyboardPlayerPyGame(Player):
             best_sim = float(sims[best_node])
             print(f"  {view_names[i]}: best node {best_node}, sim={best_sim:.4f}")
 
-        # Average similarities across all views
         avg_sims = np.mean(all_sims, axis=0)
         self.goal_node = int(np.argmax(avg_sims))
         avg_sim = float(avg_sims[self.goal_node])
         d = float(np.sqrt(max(0, 2 - 2 * avg_sim)))
 
-        # Also check consensus: how many views agree on the goal region (+/- 5 nodes)
         consensus = sum(1 for sims in all_sims
                         if abs(int(np.argmax(sims)) - self.goal_node) <= 5)
+
+        self.low_confidence_goal = avg_sim < 0.25
+        if self.low_confidence_goal:
+            print(f"WARNING: Low goal confidence! Target may not be in exploration data.")
 
         print(f"Goal: node {self.goal_node} (avg_sim={avg_sim:.4f}, d={d:.4f}, consensus={consensus}/4)")
 
     def _get_current_node(self) -> int:
         feat = self.extractor.extract(self.fpv)
-        return int(np.argmax(self.database @ feat))
+        sims = self.database @ feat
+
+        # Temporal smoothing: blend with previous localization
+        if hasattr(self, '_prev_sims') and self._prev_sims is not None:
+            sims = 0.6 * sims + 0.4 * self._prev_sims
+        self._prev_sims = sims.copy()
+
+        cur = int(np.argmax(sims))
+
+        # Jump detection: if localization jumps > 50 nodes, trust previous
+        if hasattr(self, '_prev_node') and self._prev_node is not None:
+            if abs(cur - self._prev_node) > 50:
+                cur = self._prev_node
+        self._prev_node = cur
+
+        return cur
 
     def _get_path(self, start: int) -> list:
         try:
@@ -419,39 +539,32 @@ class KeyboardPlayerPyGame(Player):
         if self.fpv is None or self.goal_node is None:
             return Action.IDLE
 
-        # Hold current action for several frames before re-planning
         if self.action_hold_counter > 0:
             self.action_hold_counter -= 1
             return self.current_action
 
-        # Re-localize and re-plan
         cur = self._get_current_node()
         self.node_history.append(cur)
         path = self._get_path(cur)
         hops = len(path) - 1
 
-        # Close enough → check in (with visual confirmation)
         if hops <= CHECKIN_THRESHOLD:
-            # Visual similarity confirmation: compare FPV to front target
             targets = self.get_target_images()
             if targets and len(targets) > 0:
                 fpv_vlad = self.extractor.extract(self.fpv)
                 front_vlad = self.extractor.extract(targets[0])
                 visual_sim = float(fpv_vlad @ front_vlad)
-
-                # Check in if: very close (hops <= 1) OR visually similar (sim > 0.3)
-                if hops <= 1 or visual_sim > 0.3:
+                sim_threshold_high = 0.35 if self.low_confidence_goal else 0.25
+                sim_threshold_low = 0.35 if self.low_confidence_goal else 0.15
+                if (hops <= 1 and visual_sim > sim_threshold_high) or (hops == 0 and visual_sim > sim_threshold_low):
                     print(f"CHECKIN! node {cur}, goal {self.goal_node}, {hops} hops, sim={visual_sim:.3f}")
                     return Action.CHECKIN
                 else:
-                    # Not visually similar enough, keep navigating
                     print(f"Near goal but low visual sim={visual_sim:.3f}, continuing...")
             else:
-                # No target images, fall back to hop-based check-in
                 print(f"CHECKIN! Current node {cur}, goal {self.goal_node}, {hops} hops away")
                 return Action.CHECKIN
 
-        # Stuck detection: same node repeatedly (graph-based)
         if (len(self.node_history) == STUCK_THRESHOLD and
                 len(set(self.node_history)) == 1):
             print(f"STUCK at node {cur}, taking random action")
@@ -463,14 +576,11 @@ class KeyboardPlayerPyGame(Player):
             self.action_hold_counter = ACTION_HOLD_FRAMES * 2
             return self.current_action
 
-        # Frame-based stuck detection: physically stuck against wall
         if self._is_stuck(self.fpv, self.prev_frame):
             self.nav_stuck_frames += 1
             if self.nav_stuck_frames > 10:
-                # Physically stuck for too long, try backing up then turning
                 print(f"NAV STUCK: {self.nav_stuck_frames} frames, backing up + turning")
                 self.nav_stuck_frames = 0
-                # Alternate between backup and turn
                 if np.random.random() < 0.5:
                     self.current_action = Action.BACKWARD
                 else:
@@ -478,19 +588,16 @@ class KeyboardPlayerPyGame(Player):
                 self.action_hold_counter = ACTION_HOLD_FRAMES * 3
                 return self.current_action
         else:
-            # Reset stuck counter when we actually move
             self.nav_stuck_frames = 0
 
-        # Get next action from path
+        if hops == 0:
+            return Action.CHECKIN
         next_node = path[1]
         edge_data = self.G[cur][next_node]
         edge_type = edge_data.get("edge_type", "temporal")
 
         if edge_type == "visual":
-            # Visual edge = loop closure, not a real movement
-            # Try to follow the path past the visual jump
             if len(path) > 2:
-                # Look at the edge after the visual jump
                 after_jump = path[2]
                 action_str = self._edge_action(next_node, after_jump)
             else:
@@ -501,7 +608,6 @@ class KeyboardPlayerPyGame(Player):
         self.current_action = ACTION_MAP.get(action_str, Action.FORWARD)
         self.action_hold_counter = ACTION_HOLD_FRAMES
 
-        # Log progress periodically
         self.nav_tick += 1
         if self.nav_tick % 10 == 0:
             print(f"Nav tick {self.nav_tick}: node {cur} -> goal {self.goal_node}, "
@@ -512,85 +618,42 @@ class KeyboardPlayerPyGame(Player):
     # --- Section 7: Exploration (Wall-Following) ---
 
     def _is_stuck(self, current_frame: np.ndarray, previous_frame: np.ndarray) -> bool:
-        """
-        Detect if the agent is stuck by comparing two consecutive frames.
-
-        Uses MSE (Mean Squared Error) on grayscale, resized frames.
-        If the frames are nearly identical (low MSE), the agent didn't move.
-
-        Args:
-            current_frame: Current FPV image (BGR, any size)
-            previous_frame: Previous FPV image (BGR, any size)
-
-        Returns:
-            True if frames are too similar (agent is stuck), False otherwise
-        """
         if current_frame is None or previous_frame is None:
             return False
-
-        # Convert to grayscale
         gray_cur = cv2.cvtColor(current_frame, cv2.COLOR_BGR2GRAY)
         gray_prev = cv2.cvtColor(previous_frame, cv2.COLOR_BGR2GRAY)
-
-        # Resize to small size for fast comparison
         gray_cur = cv2.resize(gray_cur, STUCK_FRAME_SIZE)
         gray_prev = cv2.resize(gray_prev, STUCK_FRAME_SIZE)
-
-        # Compute MSE
         mse = np.mean((gray_cur.astype(np.float32) - gray_prev.astype(np.float32)) ** 2)
-
-        # Low MSE means frames are very similar → stuck
         return mse < STUCK_MSE_THRESHOLD
 
     def _explore_act(self) -> Action:
-        """
-        Wall-following state machine for automated exploration.
-
-        States:
-        - FORWARD: Move forward, detect stuck, periodic right-check
-        - TURN_LEFT: Turn left 90° when blocked
-        - TURN_RIGHT: Turn right 90° (during CHECK_RIGHT)
-        - CHECK_RIGHT: Periodic right check for side corridors
-        - REVERSE: 180° turn for dead ends
-
-        Returns:
-            Action to execute this frame
-        """
-        # Check if stuck (comparing current frame to previous)
         stuck = self._is_stuck(self.fpv, self.prev_frame)
 
         if self.explore_state == ExploreState.FORWARD:
             if stuck:
-                # Wall ahead - increment stuck counter and turn left
                 self.consecutive_stuck += 1
                 if self.consecutive_stuck >= 3:
-                    # Dead end - need 180° turn
                     self.explore_state = ExploreState.REVERSE
                     self.turn_counter = 0
                     return Action.LEFT
                 else:
-                    # Try turning left
                     self.explore_state = ExploreState.TURN_LEFT
                     self.turn_counter = 0
                     return Action.LEFT
             else:
-                # Moved successfully
                 self.consecutive_stuck = 0
                 self.forward_count += 1
-
-                # Periodic right check to find side corridors
                 if self.forward_count >= CHECK_RIGHT_INTERVAL:
                     self.forward_count = 0
                     self.explore_state = ExploreState.CHECK_RIGHT
                     self.turn_counter = 0
                     return Action.RIGHT
-
                 return Action.FORWARD
 
         elif self.explore_state == ExploreState.TURN_LEFT:
             self.turn_counter += 1
             if self.turn_counter >= TURN_STEPS_90:
-                # Finished 90° left turn, try forward
                 self.explore_state = ExploreState.FORWARD
                 return Action.FORWARD
             return Action.LEFT
@@ -598,7 +661,6 @@ class KeyboardPlayerPyGame(Player):
         elif self.explore_state == ExploreState.TURN_RIGHT:
             self.turn_counter += 1
             if self.turn_counter >= TURN_STEPS_90:
-                # Finished 90° right turn, try forward
                 self.explore_state = ExploreState.FORWARD
                 return Action.FORWARD
             return Action.RIGHT
@@ -606,15 +668,11 @@ class KeyboardPlayerPyGame(Player):
         elif self.explore_state == ExploreState.CHECK_RIGHT:
             self.turn_counter += 1
             if self.turn_counter >= TURN_STEPS_90:
-                # Finished turning right, now try forward
-                # If we're stuck after turning right, turn back left
                 if stuck:
-                    # No corridor to the right, turn back left
                     self.explore_state = ExploreState.TURN_LEFT
                     self.turn_counter = 0
                     return Action.LEFT
                 else:
-                    # Found a corridor! Continue forward
                     self.explore_state = ExploreState.FORWARD
                     self.consecutive_stuck = 0
                     return Action.FORWARD
@@ -623,13 +681,11 @@ class KeyboardPlayerPyGame(Player):
         elif self.explore_state == ExploreState.REVERSE:
             self.turn_counter += 1
             if self.turn_counter >= TURN_STEPS_180:
-                # Finished 180° turn
                 self.explore_state = ExploreState.FORWARD
                 self.consecutive_stuck = 0
                 return Action.FORWARD
             return Action.LEFT
 
-        # Fallback
         return Action.FORWARD
 
     # --- Display ---
