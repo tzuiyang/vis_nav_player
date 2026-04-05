@@ -21,6 +21,7 @@ from tqdm import tqdm
 CACHE_DIR = "cache"
 IMAGE_DIR = "data/images/"
 DATA_INFO_PATH = "data/data_info.json"
+DEFAULT_DATA_DIR = "exploration_data"
 
 # Graph construction
 TEMPORAL_WEIGHT = 1.0       # edge weight for consecutive frames
@@ -29,6 +30,89 @@ VISUAL_WEIGHT_SCALE = 3.0   # weight += scale * vlad_distance
 MIN_SHORTCUT_GAP = 50       # minimum trajectory index gap for shortcuts
 
 os.makedirs(CACHE_DIR, exist_ok=True)
+
+
+def resolve_dataset_paths(data_dir: str) -> tuple[str, str]:
+    """Resolve a dataset root into (data_info_path, image_dir)."""
+    return os.path.join(data_dir, "data_info.json"), os.path.join(data_dir, "images")
+
+
+def load_motion_frames(data_dir: str, subsample_rate: int) -> tuple[list[dict], list[str], list[tuple[int, int]]]:
+    """Load legacy or multi-trajectory exploration data.
+
+    Returns:
+        motion_frames: filtered and subsampled metadata entries
+        file_list: image paths relative to dataset-specific image roots
+        traj_boundaries: list of (start, end) index ranges per trajectory
+    """
+    pure = {"FORWARD", "LEFT", "RIGHT", "BACKWARD"}
+    traj_dirs = sorted(
+        d for d in os.listdir(data_dir)
+        if d.startswith("traj_") and os.path.isdir(os.path.join(data_dir, d))
+    )
+
+    if traj_dirs:
+        all_motion = []
+        traj_boundaries = []
+        for traj_dir_name in traj_dirs:
+            traj_root = os.path.join(data_dir, traj_dir_name)
+            info_path, image_dir = resolve_dataset_paths(traj_root)
+            if not os.path.exists(info_path):
+                continue
+            with open(info_path) as f:
+                raw = json.load(f)
+
+            start_idx = len(all_motion)
+            traj_motion = [
+                {
+                    "step": d["step"],
+                    "image": d["image"],
+                    "action": d["action"][0],
+                    "traj_id": traj_dir_name,
+                    "image_root": image_dir,
+                }
+                for d in raw
+                if len(d["action"]) == 1 and d["action"][0] in pure
+            ]
+            all_motion.extend(traj_motion)
+            traj_boundaries.append((start_idx, len(all_motion)))
+
+        motion_frames = all_motion[::subsample_rate]
+        remapped = []
+        prev_traj = None
+        for idx, item in enumerate(motion_frames):
+            if item["traj_id"] != prev_traj:
+                if prev_traj is not None:
+                    remapped[-1] = (remapped[-1][0], idx)
+                remapped.append((idx, len(motion_frames)))
+                prev_traj = item["traj_id"]
+        if remapped:
+            remapped[-1] = (remapped[-1][0], len(motion_frames))
+        file_list = [m["image"] for m in motion_frames]
+        return motion_frames, file_list, remapped
+
+    info_path, image_dir = resolve_dataset_paths(data_dir)
+    if not os.path.exists(info_path):
+        return [], [], []
+
+    with open(info_path) as f:
+        raw = json.load(f)
+
+    all_motion = [
+        {
+            "step": d["step"],
+            "image": d["image"],
+            "action": d["action"][0],
+            "traj_id": "traj_0",
+            "image_root": image_dir,
+        }
+        for d in raw
+        if len(d["action"]) == 1 and d["action"][0] in pure
+    ]
+    motion_frames = all_motion[::subsample_rate]
+    file_list = [m["image"] for m in motion_frames]
+    traj_boundaries = [(0, len(motion_frames))] if motion_frames else []
+    return motion_frames, file_list, traj_boundaries
 
 
 # ---------------------------------------------------------------------------
@@ -77,7 +161,7 @@ class VLADExtractor:
 
     # --- Public API ---
 
-    def load_sift_cache(self, file_list: list[str], subsample_rate: int):
+    def load_sift_cache(self, file_list: list[str], image_root: str, subsample_rate: int):
         """Load or compute RootSIFT descriptors for all images."""
         cache_file = os.path.join(CACHE_DIR, f"sift_ss{subsample_rate}.pkl")
         if os.path.exists(cache_file):
@@ -91,7 +175,7 @@ class VLADExtractor:
         print(f"Extracting SIFT for {len(file_list)} images...")
         self._sift_cache = {}
         for fname in tqdm(file_list, desc="SIFT"):
-            img = cv2.imread(os.path.join(IMAGE_DIR, fname))
+            img = cv2.imread(os.path.join(image_root, fname))
             _, des = self.sift.detectAndCompute(img, None)
             if des is not None:
                 self._sift_cache[fname] = self._root_sift(des)
@@ -143,7 +227,8 @@ class VLADExtractor:
 class KeyboardPlayerPyGame(Player):
 
     def __init__(self, n_clusters: int = 128, subsample_rate: int = 5,
-                 top_k_shortcuts: int = 30):
+                 top_k_shortcuts: int = 30,
+                 data_dir: str = DEFAULT_DATA_DIR):
         self.fpv = None
         self.last_act = Action.IDLE
         self.screen = None
@@ -152,23 +237,21 @@ class KeyboardPlayerPyGame(Player):
 
         self.subsample_rate = subsample_rate
         self.top_k_shortcuts = top_k_shortcuts
+        self.data_dir = data_dir
+        _, self.image_dir = resolve_dataset_paths(data_dir)
 
         # Load trajectory data
         self.motion_frames = []
         self.file_list = []
-        if os.path.exists(DATA_INFO_PATH):
-            with open(DATA_INFO_PATH) as f:
-                raw = json.load(f)
-            pure = {'FORWARD', 'LEFT', 'RIGHT', 'BACKWARD'}
-            all_motion = [
-                {'step': d['step'], 'image': d['image'], 'action': d['action'][0]}
-                for d in raw
-                if len(d['action']) == 1 and d['action'][0] in pure
-            ]
-            self.motion_frames = all_motion[::subsample_rate]
-            self.file_list = [m['image'] for m in self.motion_frames]
-            print(f"Frames: {len(all_motion)} total, "
-                  f"{len(self.motion_frames)} after {subsample_rate}x subsample")
+        self.traj_boundaries = []
+        self.motion_frames, self.file_list, self.traj_boundaries = load_motion_frames(
+            data_dir, subsample_rate
+        )
+        if self.motion_frames:
+            print(f"Frames: {len(self.motion_frames)} after {subsample_rate}x subsample")
+            print(f"Dataset: {data_dir}")
+        else:
+            print(f"WARNING: No motion frames found in {data_dir}")
 
         self.extractor = VLADExtractor(n_clusters=n_clusters)
         self.database = None
@@ -233,6 +316,10 @@ class KeyboardPlayerPyGame(Player):
 
     def pre_navigation(self):
         super().pre_navigation()
+        targets = self.get_target_images()
+        if not targets:
+            print("No target images yet, deferring offline pipeline build.")
+            return
         self._build_database()
         self._build_graph()
         self._setup_goal()
@@ -243,7 +330,7 @@ class KeyboardPlayerPyGame(Player):
         if self.database is not None:
             print("Database already computed, skipping.")
             return
-        self.extractor.load_sift_cache(self.file_list, self.subsample_rate)
+        self.extractor.load_sift_cache(self.file_list, self.image_dir, self.subsample_rate)
         self.extractor.build_vocabulary(self.file_list)
         self.database = self.extractor.extract_batch(self.file_list)
         print(f"Database: {self.database.shape}")
@@ -260,8 +347,9 @@ class KeyboardPlayerPyGame(Player):
         self.G.add_nodes_from(range(n))
 
         # Temporal edges (consecutive frames)
-        for i in range(n - 1):
-            self.G.add_edge(i, i + 1, weight=TEMPORAL_WEIGHT, edge_type="temporal")
+        for start, end in self.traj_boundaries:
+            for i in range(start, end - 1):
+                self.G.add_edge(i, i + 1, weight=TEMPORAL_WEIGHT, edge_type="temporal")
 
         # Visual shortcut edges: global top-K most similar pairs
         print("Computing similarity matrix...")
@@ -278,6 +366,10 @@ class KeyboardPlayerPyGame(Player):
         # Extract top-K
         flat = sim.ravel()
         top_k = self.top_k_shortcuts
+        if top_k <= 0:
+            print("Top-0 shortcuts: skipping visual shortcut construction.")
+            print(f"Graph: {self.G.number_of_nodes()} nodes, {self.G.number_of_edges()} edges")
+            return
         top_idx = np.argpartition(flat, -top_k)[-top_k:]
         top_idx = top_idx[np.argsort(-flat[top_idx])]
 
@@ -308,7 +400,10 @@ class KeyboardPlayerPyGame(Player):
         targets = self.get_target_images()
         if not targets:
             return
-        sims = self.database @ self.extractor.extract(targets[0])
+        sims = np.zeros(len(self.database))
+        for target in targets:
+            sims += self.database @ self.extractor.extract(target)
+        sims /= len(targets)
         self.goal_node = int(np.argmax(sims))
         d = float(np.sqrt(max(0, 2 - 2 * sims[self.goal_node])))
         print(f"Goal: node {self.goal_node} (d={d:.4f})")
@@ -317,7 +412,8 @@ class KeyboardPlayerPyGame(Player):
     def _load_img(self, idx: int) -> np.ndarray | None:
         """Load image by database index."""
         if 0 <= idx < len(self.file_list):
-            return cv2.imread(os.path.join(IMAGE_DIR, self.file_list[idx]))
+            image_root = self.motion_frames[idx].get("image_root", self.image_dir)
+            return cv2.imread(os.path.join(image_root, self.file_list[idx]))
         return None
 
     def _get_current_node(self) -> int:
@@ -480,10 +576,13 @@ if __name__ == "__main__":
                         help="VLAD codebook size (default: 128)")
     parser.add_argument("--top-k", type=int, default=30,
                         help="Number of global visual shortcut edges (default: 30)")
+    parser.add_argument("--data-dir", type=str, default=DEFAULT_DATA_DIR,
+                        help="Exploration dataset directory (default: exploration_data)")
     args = parser.parse_args()
 
     vis_nav_game.play(the_player=KeyboardPlayerPyGame(
         n_clusters=args.n_clusters,
         subsample_rate=args.subsample,
         top_k_shortcuts=args.top_k,
+        data_dir=args.data_dir,
     ))
